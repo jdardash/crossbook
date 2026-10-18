@@ -76,6 +76,12 @@ struct FeedStats {
     std::uint64_t ignored{0};
     std::uint64_t rejected{0};
     std::uint64_t resyncs_requested{0};
+    /// Books discarded because the connection dropped, not because anything
+    /// disagreed. Counted separately from `resyncs_requested` on purpose: a
+    /// verifier whose exit status treats a reconnect as a failure reports the
+    /// network's behaviour rather than the book's, and an operator learns to
+    /// ignore it. See DivergenceKind::kTransportReset.
+    std::uint64_t transport_resets{0};
     std::uint64_t snapshots_applied{0};
     std::uint64_t checksums_verified{0};
     std::uint64_t checksum_mismatches{0};
@@ -201,6 +207,30 @@ public:
         synced_ = false;
         tracker_.invalidate();
         ++stats_.resyncs_requested;
+    }
+
+    /// The connection dropped and came back. Discard the book.
+    ///
+    /// Distinct from `invalidate` in exactly one way, and it is the way that
+    /// matters: this is not the venue disagreeing with us, so it does not count
+    /// toward `resyncs_requested` and must not fail a verification run. What it
+    /// does do is identical — the book is unsynced and no update will be applied
+    /// until a snapshot arrives — because the venue kept publishing while we
+    /// were away. A level that was deleted during the outage will never be
+    /// deleted again, so carrying the book across the gap leaves a phantom that
+    /// nothing downstream can detect.
+    ///
+    /// Callers that reconnect MUST call this. A resubscribe on a venue that
+    /// replies with a snapshot would paper over it, but a venue that replies
+    /// with diffs would not, and the difference is invisible until the book is
+    /// already wrong.
+    void on_transport_reset() {
+        log_.record(Divergence{DivergenceKind::kTransportReset, venue_, book_.spec().symbol,
+                               last_ts_, tracker_.last_applied_id(), 0, 0,
+                               "connection re-established; book discarded"});
+        synced_ = false;
+        tracker_.invalidate();
+        ++stats_.transport_resets;
     }
 
     /// Declare the feed stale if nothing has arrived within `max_gap_ns`.

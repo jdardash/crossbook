@@ -491,3 +491,166 @@ TEST_CASE("a level the book refuses is counted and logged, not evaporated",
     CHECK(feed.book().state_hash() == before);  // Refused, not stored.
     CHECK(feed.divergences().count(DivergenceKind::kMalformedMessage) >= 1);
 }
+
+// ---------------------------------------------------------------------------
+// Transport outages
+// ---------------------------------------------------------------------------
+
+TEST_CASE("a reconnect discards the book and demands a snapshot", "[feed][transport]") {
+    // The venue kept publishing while we were away. A level deleted during the
+    // outage will never be deleted again, so anything carried across the gap is
+    // a phantom that no later message can clear and nothing downstream can see.
+    auto feed = make_binance();
+    const DecodedMessage& snap = feed.decoder().decode_snapshot(
+        R"({"lastUpdateId":100,"bids":[["45283.50","1.00000000"]],"asks":[]})");
+    REQUIRE(feed.apply_snapshot(snap) == FeedStatus::kApplied);
+    REQUIRE(feed.handle(binance_update(98, 105)) == FeedStatus::kApplied);
+    REQUIRE(feed.synced());
+
+    feed.on_transport_reset();
+
+    CHECK_FALSE(feed.synced());
+    // And it stays stopped: the next update is refused rather than applied on
+    // top of state that predates the gap.
+    CHECK(feed.handle(binance_update(106, 110)) == FeedStatus::kNeedsSnapshot);
+    CHECK_FALSE(feed.synced());
+}
+
+TEST_CASE("a reconnect is not counted as the venue disagreeing", "[feed][transport]") {
+    // THE DISTINCTION THIS API EXISTS FOR. crossbook_verify exits non-zero when
+    // resyncs_requested is non-zero, because a resync means the book was found
+    // to be wrong. An outage does not mean that. Routing reconnects through
+    // invalidate() would make a 24-hour run's exit status report the network's
+    // behaviour rather than the book's, and an operator then learns to ignore
+    // the one signal the tool exists to produce.
+    auto feed = make_binance();
+    const DecodedMessage& snap = feed.decoder().decode_snapshot(
+        R"({"lastUpdateId":100,"bids":[["45283.50","1.00000000"]],"asks":[]})");
+    REQUIRE(feed.apply_snapshot(snap) == FeedStatus::kApplied);
+    REQUIRE(feed.handle(binance_update(98, 105)) == FeedStatus::kApplied);
+
+    feed.on_transport_reset();
+
+    CHECK(feed.stats().transport_resets == 1);
+    CHECK(feed.stats().resyncs_requested == 0);
+    CHECK(feed.divergences().count(DivergenceKind::kTransportReset) == 1);
+    CHECK(feed.divergences().count(DivergenceKind::kStaleFeed) == 0);
+    CHECK(feed.divergences().count(DivergenceKind::kSequenceGap) == 0);
+}
+
+TEST_CASE("an outage does not move the match rate", "[feed][transport][kraken]") {
+    // The match rate's denominator is updates actually compared against the
+    // exchange. An outage compares nothing, so it must not appear in either
+    // term — otherwise a flaky network reads as a book that disagrees with the
+    // venue, which is precisely the claim this library is about.
+    auto feed = make_kraken();
+    REQUIRE(feed.handle(kraken_snapshot(expected_snapshot_checksum())) == FeedStatus::kApplied);
+    REQUIRE(feed.stats().checksums_verified == 1);
+    const double before = feed.match_rate();
+
+    feed.on_transport_reset();
+
+    CHECK(feed.match_rate() == before);
+    CHECK(feed.stats().checksum_mismatches == 0);
+    CHECK(feed.stats().checksums_verified == 1);
+}
+
+TEST_CASE("a resubscribe snapshot brings the book back after an outage",
+          "[feed][transport][kraken]") {
+    // Recovery has to actually complete, not merely be demanded. Kraken answers
+    // a fresh subscribe with a snapshot, which is what makes reconnect-and-
+    // resubscribe a working recovery on this venue.
+    auto feed = make_kraken();
+    REQUIRE(feed.handle(kraken_snapshot(expected_snapshot_checksum())) == FeedStatus::kApplied);
+
+    feed.on_transport_reset();
+    REQUIRE_FALSE(feed.synced());
+
+    REQUIRE(feed.handle(kraken_snapshot(expected_snapshot_checksum())) == FeedStatus::kApplied);
+    CHECK(feed.synced());
+    CHECK(feed.stats().checksum_mismatches == 0);
+    CHECK(feed.stats().snapshots_applied == 2);
+}
+
+TEST_CASE("a reset before any snapshot is harmless", "[feed][transport]") {
+    // A connection that drops during the opening handshake resets a feed that
+    // never synced. It must not pretend a book was lost.
+    auto feed = make_binance();
+    REQUIRE_FALSE(feed.synced());
+    feed.on_transport_reset();
+    CHECK_FALSE(feed.synced());
+    CHECK(feed.stats().transport_resets == 1);
+    CHECK(feed.stats().resyncs_requested == 0);
+}
+
+// ---------------------------------------------------------------------------
+// The Binance snapshot procedure
+// ---------------------------------------------------------------------------
+
+TEST_CASE("the event straddling lastUpdateId must survive the snapshot fetch",
+          "[feed][binance][snapshot]") {
+    // THE ORDERING BUG THE LIVE RUNNER IS BUILT TO AVOID, pinned offline.
+    //
+    // Binance's documented procedure says open the stream first and buffer,
+    // then fetch the REST snapshot. The reason is this event: the one whose
+    // [U, u] range contains lastUpdateId + 1. It is normally in flight while the
+    // HTTP request is, and it is the only event that can bridge the snapshot to
+    // the live stream.
+    //
+    // Here it is delivered after the snapshot is applied — which is exactly what
+    // happens when frames queue in the kernel receive buffer during the fetch —
+    // and it must be accepted.
+    auto feed = make_binance();
+    const DecodedMessage& snap = feed.decoder().decode_snapshot(
+        R"({"lastUpdateId":100,"bids":[["45283.50","1.00000000"]],"asks":[]})");
+    REQUIRE(feed.apply_snapshot(snap) == FeedStatus::kApplied);
+
+    // Queued during the fetch, entirely below the snapshot: dropped in silence.
+    CHECK(feed.handle(binance_update(95, 99)) == FeedStatus::kIgnored);
+    // The straddling event: U=100 <= 101 <= u=103.
+    CHECK(feed.handle(binance_update(100, 103)) == FeedStatus::kApplied);
+    // And the stream continues from there.
+    CHECK(feed.handle(binance_update(104, 108)) == FeedStatus::kApplied);
+    CHECK(feed.synced());
+    CHECK(feed.sequence().stats().gaps_detected == 0);
+}
+
+TEST_CASE("dropping the straddling event costs the book, not one update",
+          "[feed][binance][snapshot]") {
+    // The failure mode of fetching the snapshot BEFORE opening the stream, or of
+    // discarding frames that arrive while the fetch is in flight. Losing the
+    // bridging event is not a missing update — the next event cannot straddle
+    // either, so the feed demands another snapshot and the same race repeats.
+    // A resync loop on a stream with no gap in it.
+    auto feed = make_binance();
+    const DecodedMessage& snap = feed.decoder().decode_snapshot(
+        R"({"lastUpdateId":100,"bids":[["45283.50","1.00000000"]],"asks":[]})");
+    REQUIRE(feed.apply_snapshot(snap) == FeedStatus::kApplied);
+
+    // The straddling event (100..103) never arrives. The next one begins past
+    // the anchor and cannot bridge the gap.
+    CHECK(feed.handle(binance_update(104, 108)) == FeedStatus::kNeedsSnapshot);
+    CHECK_FALSE(feed.synced());
+    CHECK(feed.sequence().stats().gaps_detected == 1);
+}
+
+TEST_CASE("a refetched snapshot recovers the book after a gap", "[feed][binance][snapshot]") {
+    // What the live runner does on kNeedsSnapshot: fetch again, apply, resume.
+    // Worth asserting because the spot anchor is `lastUpdateId + 1` and the
+    // first event after any resync starts exactly there — the case a
+    // futures-shaped anchor rejects, which is how the original resync loop got
+    // in.
+    auto feed = make_binance();
+    const DecodedMessage& first = feed.decoder().decode_snapshot(
+        R"({"lastUpdateId":100,"bids":[["45283.50","1.00000000"]],"asks":[]})");
+    REQUIRE(feed.apply_snapshot(first) == FeedStatus::kApplied);
+    REQUIRE(feed.handle(binance_update(104, 108)) == FeedStatus::kNeedsSnapshot);
+
+    const DecodedMessage& second = feed.decoder().decode_snapshot(
+        R"({"lastUpdateId":200,"bids":[["45283.50","2.00000000"]],"asks":[]})");
+    REQUIRE(feed.apply_snapshot(second) == FeedStatus::kApplied);
+
+    // The modal shape after a resync: the stream resumes at exactly anchor.
+    CHECK(feed.handle(binance_update(201, 205)) == FeedStatus::kApplied);
+    CHECK(feed.synced());
+}

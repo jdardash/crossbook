@@ -85,6 +85,15 @@ struct Options {
     bool quiet{false};
     bool sweep{false};  ///< Replay across a ladder of rates; report the curve.
     std::uint64_t sweep_bound_ns{100'000};  ///< p99 bound defining the knee.
+    /// Declare the book stale if the venue's own timestamps stop advancing for
+    /// this long. Zero disables it.
+    ///
+    /// Separate from the transport-level probe in LiveSession, and both are
+    /// needed: that one answers "is the socket alive", this one answers "is the
+    /// venue still publishing *this instrument*". A connection delivering
+    /// heartbeats for a channel that has gone silent is healthy by every
+    /// transport measure and is still serving a frozen book.
+    int stale_seconds{60};
 };
 
 /// Pin this thread to one core.
@@ -278,6 +287,14 @@ void print_report(const FeedT& feed, const Options& options, double elapsed_s) {
                 static_cast<unsigned long long>(stats.snapshots_applied));
     std::printf("resyncs requested    %llu\n",
                 static_cast<unsigned long long>(stats.resyncs_requested));
+    // Reported next to the resyncs it is deliberately not counted among. A run
+    // that rebuilt its book four times because the socket dropped observed less
+    // of the market than the elapsed time suggests, and that is a caveat on the
+    // match rate below — but it is not the venue disagreeing, so it does not
+    // fail the run. See DivergenceKind::kTransportReset.
+    std::printf("transport resets     %llu%s\n",
+                static_cast<unsigned long long>(stats.transport_resets),
+                stats.transport_resets != 0 ? "  (outage; book rebuilt, not a disagreement)" : "");
     // Surfaced because zero trims on a depth-limited feed means the depth was
     // never configured, and that is exactly the misconfiguration that produces
     // a book which looks right for minutes and then fails its checksums.
@@ -365,9 +382,54 @@ template <typename FeedT>
     return 0;
 }
 
+/// The one-line progress display, shared by every path that prints it so a quiet
+/// market and a busy one report the same fields.
+template <typename FeedT>
+void report_progress(const FeedT& feed, std::int64_t start_ns, std::int64_t now_ns) {
+    const double elapsed = static_cast<double>(now_ns - start_ns) / 1e9;
+    std::printf("\r%6.1fs  %7llu verified  %llu mismatched  %.4f%%  %s   ", elapsed,
+                static_cast<unsigned long long>(feed.stats().checksums_verified),
+                static_cast<unsigned long long>(feed.stats().checksum_mismatches),
+                feed.match_rate() * 100.0, feed.synced() ? "synced" : "UNSYNCED");
+    (void)std::fflush(stdout);
+}
+
 // ---------------------------------------------------------------------------
 // Live
 // ---------------------------------------------------------------------------
+
+[[nodiscard]] std::string kraken_subscribe(const std::string& symbol, int depth, bool subscribe);
+
+/// Ask the feed whether the venue has stopped publishing this instrument, and
+/// re-subscribe if it has. Returns true when the book was invalidated.
+///
+/// THE CLOCK DOMAINS HERE ARE DELIBERATE. `Feed::check_staleness` compares the
+/// venue's own timestamp on the last applied message against the value passed
+/// in, so what it wants is wall-clock — `unix_ns()`, not the steady clock used
+/// for elapsed time everywhere else in this file. Passing the steady clock
+/// compares nanoseconds-since-boot against nanoseconds-since-1970 and yields a
+/// number so large that the feed is declared stale on the first call.
+///
+/// It does mean the threshold absorbs any offset between this host's clock and
+/// the venue's, which is the reason the default is tens of seconds rather than
+/// hundreds of milliseconds: NTP-level skew must be far inside it.
+template <typename FeedT>
+[[nodiscard]] bool check_and_recover_staleness(FeedT& feed, const Options& options,
+                                               crossbook::tools::LiveSession& session) {
+    if (options.stale_seconds <= 0) {
+        return false;
+    }
+    const crossbook::Timestamp max_gap =
+        static_cast<crossbook::Timestamp>(options.stale_seconds) * 1'000'000'000LL;
+    if (!feed.check_staleness(unix_ns(), max_gap)) {
+        return false;
+    }
+    std::fprintf(stderr, "\nno update for %ds; the book is stale, resubscribing\n",
+                 options.stale_seconds);
+    (void)session.client().send_text(kraken_subscribe(options.symbol, options.depth, false));
+    (void)session.client().send_text(kraken_subscribe(options.symbol, options.depth, true));
+    return true;
+}
 
 [[nodiscard]] std::string kraken_subscribe(const std::string& symbol, int depth, bool subscribe) {
     return std::string(R"({"method":")") + (subscribe ? "subscribe" : "unsubscribe") +
@@ -378,15 +440,25 @@ template <typename FeedT>
 int run_kraken_live(Options& options) {
     using namespace crossbook;
 
-    net::WebSocketClient client;
     const std::string url = "wss://ws.kraken.com/v2";
+    tools::LiveSession::Config config;
+    config.url = url;
+    // Sent again after every reconnect. Kraken answers a subscribe with a fresh
+    // snapshot, which is what re-syncs the book; a session that only subscribed
+    // once would come back from an outage with an open socket and silence.
+    config.subscribe = kraken_subscribe(options.symbol, options.depth, true);
+    config.quiet = options.quiet;
+    // `--seconds N` has to bound the connect attempts too, not just the read
+    // loop, or a run against an unreachable venue never ends.
+    config.deadline_ns =
+        options.seconds > 0
+            ? steady_ns() + static_cast<std::int64_t>(options.seconds) * 1'000'000'000LL
+            : 0;
+    tools::LiveSession session(std::move(config), &g_stop);
+
     std::printf("connecting to %s\n", url.c_str());
-    if (!tools::connect_with_backoff(client, url)) {
-        std::fprintf(stderr, "error: %s\n", client.last_error().c_str());
-        return 1;
-    }
-    if (!client.send_text(kraken_subscribe(options.symbol, options.depth, true))) {
-        std::fprintf(stderr, "error: subscribe failed: %s\n", client.last_error().c_str());
+    if (!session.start()) {
+        std::fprintf(stderr, "error: %s\n", session.client().last_error().c_str());
         return 1;
     }
     std::printf("subscribed to book %s depth %d\n", options.symbol.c_str(), options.depth);
@@ -409,26 +481,43 @@ int run_kraken_live(Options& options) {
     std::int64_t next_report = start + 1'000'000'000LL;
 
     for (;;) {
-        if (g_stop.load(std::memory_order_relaxed)) {
-            std::printf("\ninterrupted\n");
-            break;
-        }
         if (deadline != 0 && steady_ns() >= deadline) {
             break;
         }
 
         net::Event event;
-        const net::ReadStatus status = client.poll(event);
-        if (status == net::ReadStatus::kNeedMore) {
-            continue;
-        }
-        if (status == net::ReadStatus::kClose) {
-            std::printf("\npeer closed (code %u)\n", static_cast<unsigned>(event.close_code));
+        const tools::LiveSession::Outcome outcome = session.poll(event);
+
+        if (outcome == tools::LiveSession::Outcome::kStopped) {
+            if (g_stop.load(std::memory_order_relaxed)) {
+                std::printf("\ninterrupted\n");
+            } else {
+                std::fprintf(stderr, "\nerror: could not reconnect: %s\n",
+                             session.client().last_error().c_str());
+            }
             break;
         }
-        if (status != net::ReadStatus::kMessage) {
-            std::fprintf(stderr, "\nerror: %s\n", client.last_error().c_str());
-            return 1;
+        if (outcome == tools::LiveSession::Outcome::kReconnected) {
+            // The venue kept publishing while we were away. Whatever the book
+            // holds is now unverifiable, and the resubscribe above will bring a
+            // snapshot that replaces it.
+            if (feed) {
+                feed->on_transport_reset();
+            }
+            continue;
+        }
+        if (outcome == tools::LiveSession::Outcome::kIdle) {
+            // Nothing arrived; still the right moment to print progress, so a
+            // silent market does not look like a hung process.
+            const std::int64_t idle_now = steady_ns();
+            if (feed && check_and_recover_staleness(*feed, options, session)) {
+                continue;
+            }
+            if (!options.quiet && feed && idle_now >= next_report) {
+                report_progress(*feed, start, idle_now);
+                next_report = idle_now + 1'000'000'000LL;
+            }
+            continue;
         }
 
         if (writer.is_open() && !writer.write(steady_ns(), event.payload)) {
@@ -481,23 +570,19 @@ int run_kraken_live(Options& options) {
             // The book is known to be wrong. Kraken has no resnapshot request,
             // so the recovery is to drop the subscription and take a new one.
             std::printf("\nresyncing after a divergence\n");
-            (void)client.send_text(kraken_subscribe(options.symbol, options.depth, false));
-            (void)client.send_text(kraken_subscribe(options.symbol, options.depth, true));
+            (void)session.client().send_text(
+                kraken_subscribe(options.symbol, options.depth, false));
+            (void)session.client().send_text(kraken_subscribe(options.symbol, options.depth, true));
         }
 
         const std::int64_t now = steady_ns();
         if (!options.quiet && now >= next_report) {
-            const double elapsed = static_cast<double>(now - start) / 1e9;
-            std::printf("\r%6.1fs  %7llu verified  %llu mismatched  %.4f%%   ", elapsed,
-                        static_cast<unsigned long long>(feed->stats().checksums_verified),
-                        static_cast<unsigned long long>(feed->stats().checksum_mismatches),
-                        feed->match_rate() * 100.0);
-            (void)std::fflush(stdout);
+            report_progress(*feed, start, now);
             next_report = now + 1'000'000'000LL;
         }
     }
 
-    client.close();
+    session.close();
     writer.close();
 
     if (!feed) {
@@ -506,11 +591,337 @@ int run_kraken_live(Options& options) {
     }
 
     print_report(*feed, options, static_cast<double>(steady_ns() - start) / 1e9);
+    std::printf("\n");
+    session.print_summary();
     if (writer.frames() > 0) {
         std::printf("capture              %s (%llu frames)\n", options.capture_path.c_str(),
                     static_cast<unsigned long long>(writer.frames()));
     }
     return verdict(*feed);
+}
+
+// ---------------------------------------------------------------------------
+// Binance live: the other half of the venue's contract
+// ---------------------------------------------------------------------------
+//
+// Binance publishes no checksum, so there is no external oracle here and this
+// path deliberately does not print a match rate. What it does prove is the
+// other claim the README makes about the venue — that continuity is verifiable
+// from `U`/`u` bounds reconciled against a REST snapshot — and that claim had
+// never been executed against the live venue. `https_get` was written for this
+// procedure, documented as "the other half of the venue's contract", and had no
+// call site anywhere in the repository; `SequenceTracker`'s straddle rule was
+// exhaustively unit-tested and had never seen a real stream.
+//
+// THE ORDERING IS THE WHOLE PROCEDURE, and getting it wrong produces a resync
+// loop that never converges:
+//
+//   1. Open the websocket FIRST and leave it open.
+//   2. Then fetch the REST snapshot. Frames arriving during the fetch queue in
+//      the kernel receive buffer — that is the buffering Binance's documented
+//      procedure asks for, and it is why no explicit buffer appears below.
+//      Fetching first instead loses the event that straddles `lastUpdateId`,
+//      after which every subsequent event fails the straddle test and demands
+//      another snapshot, forever.
+//   3. Apply the snapshot, then drain. `SequenceTracker` discards the events
+//      below the anchor and applies from the straddling one onward.
+
+/// Lower-case a symbol and drop separators: "BTC/USDT" becomes "btcusdt".
+[[nodiscard]] std::string binance_stream_symbol(std::string_view symbol) {
+    std::string out;
+    out.reserve(symbol.size());
+    for (const char c : symbol) {
+        if (c == '/' || c == '-' || c == '_') {
+            continue;
+        }
+        out.push_back((c >= 'a' && c <= 'z') ? static_cast<char>(c - 'a' + 'A') : c);
+    }
+    // The REST API wants the upper-case form; the stream path wants lower.
+    return out;
+}
+
+/// Fetch a depth snapshot and hand it to the feed.
+///
+/// Returns false when the snapshot could not be fetched or decoded, which is a
+/// retryable condition rather than a fatal one: the caller waits and asks again.
+template <typename FeedT>
+[[nodiscard]] bool fetch_and_apply_snapshot(FeedT& feed, const std::string& rest_host,
+                                            const std::string& symbol, int limit, Options& options,
+                                            bool quiet) {
+    using namespace crossbook;
+
+    const std::string path = "/api/v3/depth?symbol=" + symbol + "&limit=" + std::to_string(limit);
+    std::string body;
+    std::string error;
+    if (!net::https_get(rest_host, path, body, error)) {
+        std::fprintf(stderr, "\nsnapshot fetch failed: %s\n", error.c_str());
+        return false;
+    }
+
+    // A REST snapshot is the only Binance message with enough levels to read the
+    // instrument's precision off the wire, and the decoder must already hold the
+    // right scales to parse it. So the scales are inferred from the body before
+    // it is decoded, and the feed is only built once.
+    if (options.price_scale < 0 || options.qty_scale < 0) {
+        int price = 0;
+        int qty = 0;
+        if (!infer_scales(body, "price", "qty", true, price, qty)) {
+            std::fprintf(stderr, "\nsnapshot carried no levels; cannot infer scales\n");
+            return false;
+        }
+        if (options.price_scale < 0) {
+            options.price_scale = price;
+        }
+        if (options.qty_scale < 0) {
+            options.qty_scale = qty;
+        }
+        if (!quiet) {
+            std::printf("inferred scales: price 10^-%d, qty 10^-%d\n", options.price_scale,
+                        options.qty_scale);
+        }
+    }
+
+    const DecodedMessage& snapshot = feed.decoder().decode_snapshot(body);
+    if (feed.apply_snapshot(snapshot) != FeedStatus::kApplied) {
+        std::fprintf(stderr, "\nsnapshot rejected: %s\n",
+                     std::string(to_string(snapshot.error)).c_str());
+        return false;
+    }
+    if (!quiet) {
+        std::printf("snapshot applied: lastUpdateId %llu, %zu levels\n",
+                    static_cast<unsigned long long>(snapshot.ids.final_id), snapshot.levels.size());
+    }
+    return true;
+}
+
+int run_binance_live(Options& options) {
+    using namespace crossbook;
+
+    const bool futures = options.venue == "binance-futures";
+    if (futures) {
+        std::fprintf(stderr,
+                     "error: --venue binance-futures has no live path yet; its REST snapshot\n"
+                     "       lives on a different host and endpoint. Use --venue binance.\n");
+        return 2;
+    }
+
+    const std::string rest_symbol = binance_stream_symbol(options.symbol);
+    std::string stream_symbol = rest_symbol;
+    for (char& c : stream_symbol) {
+        c = static_cast<char>(c - 'A' + 'a');
+    }
+
+    const std::string url = "wss://stream.binance.com:9443/ws/" + stream_symbol + "@depth@100ms";
+    const std::string rest_host = "api.binance.com";
+    // 1000 is the deepest snapshot the public endpoint serves, and depth matters
+    // here for a reason the checksum venues hide: with no oracle, a level that
+    // fell outside a shallow snapshot is never noticed.
+    const int snapshot_limit = 1000;
+
+    tools::LiveSession::Config config;
+    config.url = url;
+    config.quiet = options.quiet;
+    config.deadline_ns =
+        options.seconds > 0
+            ? steady_ns() + static_cast<std::int64_t>(options.seconds) * 1'000'000'000LL
+            : 0;
+    tools::LiveSession session(std::move(config), &g_stop);
+
+    std::printf("connecting to %s\n", url.c_str());
+    if (!session.start()) {
+        std::fprintf(stderr, "error: %s\n", session.client().last_error().c_str());
+        return 1;
+    }
+
+    CaptureWriter writer;
+    if (!options.capture_path.empty() &&
+        !writer.open(options.capture_path, "binance", options.symbol, unix_ns())) {
+        std::fprintf(stderr, "error: cannot write %s\n", options.capture_path.c_str());
+        return 1;
+    }
+
+    // Scales are unknown until the snapshot arrives, but the decoder needs them
+    // to parse it. Built with a placeholder and rebuilt once inference has run —
+    // the alternative, guessing, is the misconfiguration that produces a book
+    // which looks right and is wrong at the eighth decimal.
+    std::unique_ptr<Feed<venues::BinanceDepthDecoder>> feed;
+
+    const std::int64_t start = steady_ns();
+    const std::int64_t deadline =
+        options.seconds > 0 ? start + static_cast<std::int64_t>(options.seconds) * 1'000'000'000LL
+                            : 0;
+    std::int64_t next_report = start + 1'000'000'000LL;
+    // Never refetch in a tight loop: the depth endpoint costs 250 request weight
+    // at limit=1000, and a resync storm is how an IP earns a 418.
+    std::int64_t snapshot_not_before = 0;
+    bool want_snapshot = true;
+    std::uint64_t snapshot_fetches = 0;
+    // A REST endpoint that is refusing us is not a transient. Binance answers
+    // 451 to a blocked jurisdiction and will answer it forever, and retrying on
+    // a timer until the run's deadline reports "nothing was applied" without
+    // ever saying why. Give up after a few and print the reason.
+    int consecutive_snapshot_failures = 0;
+    constexpr int kMaxSnapshotFailures = 4;
+
+    auto build_feed = [&]() {
+        const InstrumentSpec spec{options.symbol, static_cast<Scale>(options.price_scale),
+                                  static_cast<Scale>(options.qty_scale)};
+        venues::BinanceDepthDecoder decoder(spec, venues::BinanceMarket::kSpot);
+        const SequencePolicy policy = decoder.policy();
+        // Diff streams are diffs over a full book, not a top-N view: nothing to
+        // trim, and trimming would delete levels the venue still tracks.
+        feed = std::make_unique<Feed<venues::BinanceDepthDecoder>>("binance", std::move(decoder),
+                                                                   policy);
+    };
+
+    for (;;) {
+        if (deadline != 0 && steady_ns() >= deadline) {
+            break;
+        }
+
+        if (want_snapshot && steady_ns() >= snapshot_not_before) {
+            if (!feed) {
+                // First pass: scales are inferred inside the fetch, so the feed
+                // is built against a provisional spec and replaced if inference
+                // changed it. Cheap, and it happens once.
+                if (options.price_scale < 0 || options.qty_scale < 0) {
+                    std::string body;
+                    std::string error;
+                    if (net::https_get(rest_host,
+                                       "/api/v3/depth?symbol=" + rest_symbol + "&limit=5", body,
+                                       error)) {
+                        int price = 0;
+                        int qty = 0;
+                        if (infer_scales(body, "price", "qty", true, price, qty)) {
+                            if (options.price_scale < 0) {
+                                options.price_scale = price;
+                            }
+                            if (options.qty_scale < 0) {
+                                options.qty_scale = qty;
+                            }
+                        }
+                    }
+                }
+                if (options.price_scale < 0 || options.qty_scale < 0) {
+                    std::fprintf(stderr, "\ncannot determine scales; retrying\n");
+                    snapshot_not_before = steady_ns() + 2'000'000'000LL;
+                    continue;
+                }
+                build_feed();
+            }
+            ++snapshot_fetches;
+            if (fetch_and_apply_snapshot(*feed, rest_host, rest_symbol, snapshot_limit, options,
+                                         options.quiet)) {
+                want_snapshot = false;
+                consecutive_snapshot_failures = 0;
+            } else if (++consecutive_snapshot_failures >= kMaxSnapshotFailures) {
+                std::fprintf(stderr,
+                             "\nerror: the depth snapshot failed %d times in a row.\n"
+                             "       Binance answers HTTP 451 to a blocked jurisdiction; without\n"
+                             "       a snapshot the diff stream cannot start a book at all.\n",
+                             consecutive_snapshot_failures);
+                session.close();
+                writer.close();
+                return 1;
+            } else {
+                snapshot_not_before = steady_ns() + 2'000'000'000LL;
+            }
+        }
+
+        net::Event event;
+        const tools::LiveSession::Outcome outcome = session.poll(event);
+
+        if (outcome == tools::LiveSession::Outcome::kStopped) {
+            if (g_stop.load(std::memory_order_relaxed)) {
+                std::printf("\ninterrupted\n");
+            } else {
+                std::fprintf(stderr, "\nerror: could not reconnect: %s\n",
+                             session.client().last_error().c_str());
+            }
+            break;
+        }
+        if (outcome == tools::LiveSession::Outcome::kReconnected) {
+            if (feed) {
+                feed->on_transport_reset();
+            }
+            // Unlike Kraken, no snapshot arrives on the stream. Recovery is a
+            // REST fetch, and until it lands nothing may be applied.
+            want_snapshot = true;
+            snapshot_not_before = steady_ns();
+            continue;
+        }
+        if (outcome == tools::LiveSession::Outcome::kIdle) {
+            const std::int64_t idle_now = steady_ns();
+            if (!options.quiet && feed && idle_now >= next_report) {
+                report_progress(*feed, start, idle_now);
+                next_report = idle_now + 1'000'000'000LL;
+            }
+            continue;
+        }
+
+        if (writer.is_open() && !writer.write(steady_ns(), event.payload)) {
+            std::fprintf(stderr, "error: capture write failed\n");
+            return 1;
+        }
+        if (!feed) {
+            continue;  // Still waiting on the first snapshot; the tracker would
+                       // reject these anyway.
+        }
+
+        if (feed->handle(event.payload) == FeedStatus::kNeedsSnapshot && !want_snapshot) {
+            // Continuity broke. On a venue with no checksum this is the only
+            // signal there is, which is why it must never be swallowed.
+            std::fprintf(stderr, "\nsequence gap; refetching the snapshot\n");
+            want_snapshot = true;
+            snapshot_not_before = steady_ns() + 1'000'000'000LL;
+        }
+
+        const std::int64_t now = steady_ns();
+        if (!options.quiet && now >= next_report) {
+            report_progress(*feed, start, now);
+            next_report = now + 1'000'000'000LL;
+        }
+    }
+
+    session.close();
+    writer.close();
+
+    if (!feed) {
+        std::fprintf(stderr, "\nerror: no snapshot was ever applied; nothing was checked\n");
+        return 1;
+    }
+
+    print_report(*feed, options, static_cast<double>(steady_ns() - start) / 1e9);
+    std::printf("snapshot fetches     %llu\n", static_cast<unsigned long long>(snapshot_fetches));
+    std::printf("\n");
+    session.print_summary();
+    if (writer.frames() > 0) {
+        std::printf("capture              %s (%llu frames)\n", options.capture_path.c_str(),
+                    static_cast<unsigned long long>(writer.frames()));
+    }
+
+    // Deliberately NOT `verdict()`. That function requires a verified checksum
+    // and Binance publishes none, so reusing it would report FAIL on a run that
+    // proved exactly what this venue makes provable. The claim here is narrower
+    // and is stated as such: continuity held, or it did not.
+    const auto& stats = feed->stats();
+    const auto& seq = feed->sequence().stats();
+    if (stats.applied == 0) {
+        std::fprintf(stderr, "\nFAIL: nothing was applied\n");
+        return 1;
+    }
+    if (seq.gaps_detected != 0 || stats.rejected != 0) {
+        std::fprintf(stderr, "\nFAIL: %llu sequence gap(s), %llu rejected frame(s)\n",
+                     static_cast<unsigned long long>(seq.gaps_detected),
+                     static_cast<unsigned long long>(stats.rejected));
+        return 1;
+    }
+    std::printf(
+        "\nPASS: %llu updates applied with unbroken U/u continuity from the snapshot\n"
+        "      (no checksum exists on this venue; this is continuity, not an\n"
+        "       external check of the book's contents)\n",
+        static_cast<unsigned long long>(seq.applied));
+    return 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -745,7 +1156,11 @@ void print_usage() {
         "  crossbook_verify --replay <capture> [--speed 1.0]\n"
         "\n"
         "Options:\n"
-        "  --venue <name>     kraken (the only venue publishing a checksum)\n"
+        "  --venue <name>     kraken | binance\n"
+        "                     kraken verifies the book against the venue's CRC32.\n"
+        "                     binance has no checksum: it fetches a REST snapshot,\n"
+        "                     reconciles it with the diff stream, and verifies U/u\n"
+        "                     continuity only. The verdict says which one you got.\n"
         "  --symbol <sym>     instrument, in the venue's own spelling (default: BTC/USD)\n"
         "  --depth <n>        book depth to subscribe to (default: 10)\n"
         "  --seconds <n>      run for n seconds; 0 runs until Ctrl-C (default: 30)\n"
@@ -761,10 +1176,18 @@ void print_usage() {
         "  --realtime         raise priority for the measurement\n"
         "  --price-scale <n>  override the inferred price precision\n"
         "  --qty-scale <n>    override the inferred quantity precision\n"
+        "  --stale-after <s>  invalidate the book if the venue's timestamps stop\n"
+        "                     advancing for s seconds; 0 disables (default: 60)\n"
         "  --quiet            suppress the progress line\n"
         "\n"
+        "Live runs reconnect on their own: a dropped socket, a peer close, or a\n"
+        "connection that stays open and stops delivering are all outages, not\n"
+        "reasons to stop. Each one discards the book and rebuilds it from a fresh\n"
+        "snapshot, and the count and total downtime are reported at the end.\n"
+        "\n"
         "Exits non-zero if any checksum mismatched, any frame failed to decode, or\n"
-        "nothing was verified at all.\n");
+        "nothing was verified at all. A reconnect on its own is not a failure --\n"
+        "it is a gap in observation, reported separately as a transport reset.\n");
 }
 
 }  // namespace
@@ -809,6 +1232,8 @@ int main(int argc, char** argv) {
             options.sweep_bound_ns = static_cast<std::uint64_t>(std::atoll(value("--sweep-bound")));
         } else if (arg == "--pin") {
             options.pin_core = std::atoi(value("--pin"));
+        } else if (arg == "--stale-after") {
+            options.stale_seconds = std::atoi(value("--stale-after"));
         } else if (arg == "--realtime") {
             options.realtime = true;
         } else if (arg == "--quiet") {
@@ -829,14 +1254,18 @@ int main(int argc, char** argv) {
     if (!options.replay_path.empty()) {
         return run_replay(options);
     }
-    if (options.venue != "kraken") {
-        // Binance publishes no checksum, so there is nothing to verify against
-        // live beyond sequence continuity. Saying so is better than printing a
-        // match rate over zero checks.
-        std::fprintf(stderr,
-                     "error: only kraken publishes a checksum to verify against live.\n"
-                     "       use crossbook_capture for other venues, then replay the capture.\n");
-        return 2;
+    if (options.venue == "kraken") {
+        return run_kraken_live(options);
     }
-    return run_kraken_live(options);
+    if (options.venue == "binance" || options.venue == "binance-futures") {
+        // Binance publishes no checksum, so this path verifies continuity rather
+        // than contents and says so in its own verdict. That is a weaker claim
+        // than Kraken's and is reported as one — but it is the claim the venue
+        // makes available, and leaving it unrunnable meant the REST-snapshot
+        // half of the venue's contract had never executed at all.
+        return run_binance_live(options);
+    }
+    std::fprintf(stderr, "error: unknown venue '%s'; try kraken or binance\n",
+                 options.venue.c_str());
+    return 2;
 }

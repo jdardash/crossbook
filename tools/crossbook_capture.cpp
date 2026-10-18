@@ -201,20 +201,28 @@ int main(int argc, char** argv) {
     (void)std::signal(SIGTERM, on_signal);
 #endif
 
-    crossbook::net::WebSocketClient client;
-    std::printf("connecting to %s\n", venue.url.c_str());
+    // A capture is usually the longest-running thing anyone points at a venue,
+    // which makes it the thing most certain to meet a disconnect. Ending the run
+    // there produces a file that is silently short — and a capture whose gap is
+    // invisible is worse than no capture, because everything downstream replays
+    // it as if it were continuous.
+    crossbook::tools::LiveSession::Config session_config;
+    session_config.url = venue.url;
+    session_config.subscribe = venue.subscribe;
+    session_config.busy_poll = busy_poll;
+    session_config.quiet = quiet;
+    session_config.deadline_ns =
+        seconds > 0 ? steady_ns() + static_cast<std::int64_t>(seconds) * 1'000'000'000LL : 0;
+    crossbook::tools::LiveSession session(std::move(session_config), &g_stop);
 
-    if (!crossbook::tools::connect_with_backoff(client, venue.url)) {
-        std::fprintf(stderr, "error: %s\n", client.last_error().c_str());
+    std::printf("connecting to %s\n", venue.url.c_str());
+    if (!session.start()) {
+        std::fprintf(stderr, "error: %s\n", session.client().last_error().c_str());
         return 1;
     }
-    std::printf("connected: %s%s\n", client.url().host.c_str(), client.url().path.c_str());
-
+    std::printf("connected: %s%s\n", session.client().url().host.c_str(),
+                session.client().url().path.c_str());
     if (!venue.subscribe.empty()) {
-        if (!client.send_text(venue.subscribe)) {
-            std::fprintf(stderr, "error: subscribe failed: %s\n", client.last_error().c_str());
-            return 1;
-        }
         std::printf("subscribed: %s\n", venue.subscribe.c_str());
     }
 
@@ -228,9 +236,9 @@ int main(int argc, char** argv) {
     }
 
     if (busy_poll) {
-        // After the subscribe: the handshake wants its generous timeout, the
-        // steady state wants no kernel sleep at all.
-        client.set_read_timeout(0);
+        // The session re-applies this after every reconnect; connect() resets the
+        // read timeout to its default, so a reconnected busy-poll run would
+        // otherwise quietly go back to sleeping in the kernel.
         std::printf("busy-poll: spinning on the socket, one core is now spoken for\n");
     }
 
@@ -256,18 +264,33 @@ int main(int argc, char** argv) {
     int exit_code = 0;
 
     for (;;) {
-        if (g_stop.load(std::memory_order_relaxed)) {
-            std::printf("\ninterrupted\n");
-            break;
-        }
         if (deadline != 0 && steady_ns() >= deadline) {
             break;
         }
 
         crossbook::net::Event event;
-        const crossbook::net::ReadStatus status = client.poll(event);
+        const crossbook::tools::LiveSession::Outcome outcome = session.poll(event);
 
-        if (status == crossbook::net::ReadStatus::kMessage) {
+        if (outcome == crossbook::tools::LiveSession::Outcome::kStopped) {
+            if (g_stop.load(std::memory_order_relaxed)) {
+                std::printf("\ninterrupted\n");
+            } else {
+                std::fprintf(stderr, "\nerror: could not reconnect: %s\n",
+                             session.client().last_error().c_str());
+                exit_code = 1;
+            }
+            break;
+        }
+        if (outcome == crossbook::tools::LiveSession::Outcome::kReconnected) {
+            // The inter-arrival series must not span the gap: a 4-second outage
+            // would otherwise appear as one enormous inter-message gap and move
+            // every percentile computed from it.
+            previous = 0;
+            last_rx_seen = 0;
+            continue;
+        }
+
+        if (outcome == crossbook::tools::LiveSession::Outcome::kMessage) {
             const std::int64_t now = steady_ns();
             ++frames;
             bytes += event.payload.size();
@@ -280,7 +303,7 @@ int main(int argc, char** argv) {
             // from: several messages can ride one read, and re-counting the
             // same arrival stamp would flatter the tail. First message per
             // fresh stamp only.
-            const std::int64_t rx = client.last_rx_time_ns();
+            const std::int64_t rx = session.client().last_rx_time_ns();
             if (rx != 0 && rx != last_rx_seen) {
                 last_rx_seen = rx;
                 const std::int64_t user_now =
@@ -298,17 +321,11 @@ int main(int argc, char** argv) {
                 exit_code = 1;
                 break;
             }
-        } else if (status == crossbook::net::ReadStatus::kNeedMore) {
-            // Read timeout: a quiet market, not a problem. Loop round so the
-            // deadline and the signal flag still get checked.
-            continue;
-        } else if (status == crossbook::net::ReadStatus::kClose) {
-            std::printf("\npeer closed (code %u)\n", static_cast<unsigned>(event.close_code));
-            break;
         } else {
-            std::fprintf(stderr, "\nerror: %s\n", client.last_error().c_str());
-            exit_code = 1;
-            break;
+            // kIdle: a read timeout on a quiet market, or an outage the session
+            // is already handling. Loop round so the deadline and the signal
+            // flag still get checked.
+            continue;
         }
 
         const std::int64_t now = steady_ns();
@@ -323,7 +340,7 @@ int main(int argc, char** argv) {
         }
     }
 
-    client.close();
+    session.close();
     writer.close();
 
     const double elapsed = static_cast<double>(steady_ns() - start) / 1e9;
@@ -336,7 +353,11 @@ int main(int argc, char** argv) {
                 static_cast<double>(frames) / (elapsed > 0 ? elapsed : 1));
     std::printf("bytes                %.2f MiB\n", static_cast<double>(bytes) / (1024.0 * 1024.0));
     std::printf("pings answered       %llu\n",
-                static_cast<unsigned long long>(client.stats().pongs_sent));
+                static_cast<unsigned long long>(session.client().stats().pongs_sent));
+    // A capture that reconnected is not continuous, and every downstream replay
+    // treats it as if it were. Printing it next to the message count is the only
+    // thing standing between an outage and a silently short file.
+    session.print_summary();
 
     if (!gaps.empty()) {
         // Inter-arrival, not latency: this is how often the venue speaks, and it

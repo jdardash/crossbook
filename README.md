@@ -136,6 +136,25 @@ state hash           7648057f6909c67a
 The exit status is the point: any mismatch, any decode failure, any resync and it
 exits non-zero.
 
+A run that long meets the network, so the session is built to survive it. A peer
+close, a transport error, and a connection that stays open and stops delivering
+are all treated as outages: it reconnects with jittered backoff, resubscribes,
+**discards the book**, and rebuilds from a fresh snapshot. That last part is not
+optional — the venue kept publishing while we were away, so a level deleted
+during the gap will never be deleted again, and anything carried across is a
+phantom nothing downstream can detect. Reconnects are counted and reported
+separately from resyncs, and they do not fail the run: an outage is a gap in
+observation, not the venue disagreeing, and conflating the two would make the
+exit status report the network instead of the book.
+
+The third failure is the one worth naming, because it is silent. A middlebox
+that drops the flow sends no FIN and no RST, so the socket stays open, reads
+never fail, and the book freezes while the match rate keeps reporting 100% of
+an ever-smaller sample. Only an application-level probe separates that from a
+quiet market, so an idle connection gets a ping and is torn down if the pong
+misses its deadline. `--stale-after` covers the same failure one layer up, where
+the socket is healthy and the venue has stopped publishing this instrument.
+
 **And you can check this without taking my word for it.** A recorded minute of
 that feed is committed at [`tests/fixtures/kraken_btcusd_l2.cbcap`](tests/fixtures/) — 72 KB
 of verbatim Kraken bytes — and replays offline, deterministically, on every
@@ -165,6 +184,31 @@ interpreting are separate jobs, and keeping them separate is what makes a
 capture evidence rather than output: change the book implementation and the
 capture is still the bytes the exchange sent, so the new implementation can be
 held to them.
+
+### Binance: the same tool, a deliberately weaker claim
+
+```bash
+./build/release/tools/crossbook_verify --venue binance --symbol BTCUSDT --seconds 60
+```
+
+Binance publishes no checksum, so this cannot and does not print a match rate.
+What it does is the venue's documented procedure — open the diff stream, fetch
+the REST depth snapshot, reconcile the two by `U`/`u` — and report whether
+continuity held. That is continuity, not an external check of the book's
+contents, and the verdict says so in those words rather than borrowing Kraken's.
+
+The ordering is the entire procedure. The stream opens **first** and the
+snapshot is fetched second, because the event whose `[U, u]` range contains
+`lastUpdateId + 1` is normally in flight while the HTTP request is, and it is the
+only event that can bridge the snapshot to the live stream. Frames arriving
+during the fetch queue in the kernel receive buffer, which is the buffering
+Binance's documentation asks for. Get it backwards and you do not lose one
+update: the next event cannot straddle either, so the feed demands another
+snapshot and the race repeats forever. Two tests pin both directions.
+
+Note that Binance answers HTTP 451 to blocked jurisdictions, on the websocket
+handshake as well as the REST endpoint. From such an address this path cannot
+run at all, and it says that rather than retrying in silence.
 
 ### Live verification found a real bug
 

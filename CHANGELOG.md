@@ -19,6 +19,49 @@ only entries that can cost a reader an afternoon.
 
 ### Added
 
+- **Session resilience.** Both live tools now survive the network. A peer
+  close, a transport error, or a connection that stays open and stops
+  delivering are all outages: the session reconnects with exponential backoff
+  and full jitter, resubscribes, discards the book, and rebuilds it from a
+  fresh snapshot. Previously any of the three ended the process, so a run's
+  match rate measured how well the network happened to behave.
+  - `net/session.hpp`: `Backoff` and `LivenessMonitor`, both pure state
+    machines that take the clock as a parameter and touch no socket. That is
+    the point — reconnect and keepalive normally live inside an I/O loop where
+    nothing can test whether they ever fire, which is the failure class the
+    2026-08-01 audit named. 18 tests, no sleeping, no network.
+  - Full jitter on the backoff, not a fixed delay. Every client of a venue
+    loses its connection at the same instant, and un-jittered clients then
+    retry in lockstep and earn the rate limit they most need to avoid.
+  - `tools::LiveSession` returns a distinct `kReconnected` outcome rather than
+    a flag, so a caller cannot carry a book across an outage by accident.
+- **Wedged-connection detection.** `WebSocketClient::send_ping` and
+  `Feed::check_staleness` both existed, were tested, and had zero call sites
+  outside the test suite. They are now wired in at both levels: an idle socket
+  gets an application-level ping and is declared dead if the pong misses its
+  deadline, and `crossbook_verify --stale-after` invalidates the book when the
+  venue's own timestamps stop advancing. The failure they cover — a middlebox
+  silently dropping the flow, with no FIN and no RST — leaves a frozen book
+  reporting a perfect match rate for as long as anyone lets it.
+- **`Feed::on_transport_reset` and `DivergenceKind::kTransportReset`.** An
+  outage discards the book, but it is not the venue disagreeing with us, so it
+  is counted apart from `resyncs_requested` and does not fail a verification
+  run. Conflating the two would make a 24-hour run's exit status report the
+  network rather than the book, and an operator then learns to ignore the one
+  signal the tool exists to produce.
+- **`crossbook_verify --venue binance`**, the venue's other contract made
+  runnable: open the stream, fetch the REST depth snapshot, reconcile the two
+  by `U`/`u` and serve continuity. `net::https_get` was written for exactly
+  this procedure — its own comment calls it "the other half of the venue's
+  contract" — and had no call site anywhere in the repository, so the Binance
+  path could not start a book at all: live was refused, and a captured diff
+  stream replayed to "nothing was applied" because no snapshot ever arrives on
+  the wire. The verdict is deliberately narrower than Kraken's and says so:
+  continuity held, not an external check of the book's contents.
+  - The ordering is the whole procedure and is pinned by tests: the event
+    straddling `lastUpdateId` normally arrives *during* the snapshot fetch, and
+    dropping it does not cost one update — the next event cannot straddle
+    either, so the feed demands another snapshot and the race repeats forever.
 - `venues::BinanceSbeDecoder`: the Binance spot SBE binary streams (schema
   `spot_stream` 1:0) — depth diff and depth snapshot — decoded to the same
   `DecodedMessage` the JSON decoders produce, with the same route-by-symbol

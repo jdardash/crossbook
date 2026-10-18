@@ -46,11 +46,25 @@ enum class DivergenceKind : std::uint8_t {
     /// is otherwise indistinguishable from a quiet market: no frames arrive,
     /// nothing is logged, and the feed simply never syncs.
     kVenueError,
+    /// The connection dropped and was re-established, so the book was discarded
+    /// and rebuilt from a fresh snapshot.
+    ///
+    /// NOT the venue disagreeing with us — it is a gap in observation, and the
+    /// distinction is load-bearing. The venue kept publishing while we were
+    /// away, so every level held across the outage is suspect and no later
+    /// delete will ever arrive for one that was removed during it; discarding
+    /// the book is mandatory. But nothing here says the book was ever wrong,
+    /// and counting it as a disagreement would make a long run's exit code
+    /// report the network's behaviour rather than the library's. It is recorded
+    /// because it is a caveat on the match rate: a window containing four
+    /// reconnects did not observe the market an unqualified "100% matched"
+    /// implies.
+    kTransportReset,
 };
 
 /// Number of DivergenceKind values. Kept adjacent to the enum so the counter
 /// array below cannot fall behind a newly added kind.
-inline constexpr std::size_t kDivergenceKindCount = 6;
+inline constexpr std::size_t kDivergenceKindCount = 7;
 
 [[nodiscard]] constexpr std::string_view to_string(DivergenceKind k) noexcept {
     switch (k) {
@@ -66,6 +80,8 @@ inline constexpr std::size_t kDivergenceKindCount = 6;
             return "stale_feed";
         case DivergenceKind::kVenueError:
             return "venue_error";
+        case DivergenceKind::kTransportReset:
+            return "transport_reset";
     }
     return "unknown";
 }

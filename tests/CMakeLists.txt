@@ -32,6 +32,7 @@ add_executable(crossbook_tests
     test_ws_frame.cpp
     test_url.cpp
     test_handshake.cpp
+    test_session.cpp
     test_capture.cpp
     test_depth_trim.cpp
     test_fixture_replay.cpp
