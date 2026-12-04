@@ -6,6 +6,9 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -23,6 +26,7 @@ jobs:
   build:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -101,6 +105,7 @@ jobs:
   floors:
     name: floor-${{ matrix.name }}
     runs-on: ubuntu-22.04
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -158,6 +163,7 @@ jobs:
   floor-msvc:
     name: floor-msvc-19.30
     runs-on: windows-2022
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
 
@@ -226,6 +232,7 @@ jobs:
   consumer:
     name: consumer-${{ matrix.mode }}-${{ matrix.os }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -386,6 +393,7 @@ jobs:
   version:
     name: version (README tag matches project version)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
       - name: Configure with the README check enabled
@@ -401,6 +409,7 @@ jobs:
   determinism:
     name: determinism-${{ matrix.os }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -440,6 +449,7 @@ jobs:
   replay:
     name: replay-${{ matrix.os }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -490,6 +500,7 @@ jobs:
     name: live (manual)
     if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
       - name: Configure
@@ -510,6 +521,7 @@ jobs:
   sanitizers:
     name: sanitizers (asan+ubsan, via the asan preset)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
       - name: Install Ninja
@@ -532,6 +544,7 @@ jobs:
   fuzz:
     name: fuzz (smoke)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
 
@@ -609,6 +622,7 @@ jobs:
   bench:
     name: bench (compile only)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
       - name: Configure
@@ -639,6 +653,7 @@ jobs:
   format:
     name: format (clang-format 18.1.8)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
         with:
@@ -693,6 +708,7 @@ jobs:
   invariants:
     name: invariants (no float in the book)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
       - name: No floating point in the book path
