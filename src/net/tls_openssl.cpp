@@ -19,7 +19,7 @@
 //
 // HOSTNAME VERIFICATION IS EXPLICIT. `SSL_CTX_set_verify` alone validates the
 // chain but not the name, so a certificate legitimately issued for any host at
-// all would pass. `SSL_set1_host` is what ties the connection to the host we
+// all would pass. `expect_host` is what ties the connection to the host we
 // meant to reach, and it is the line most often missing from hand-rolled
 // OpenSSL clients.
 
@@ -133,8 +133,8 @@ public:
             return false;
         }
         // Chain validation plus name validation; see the file header.
-        if (::SSL_set1_host(ssl_, name.c_str()) != 1) {
-            error_ = openssl_error("SSL_set1_host");
+        if (!expect_host(name.c_str())) {
+            error_ = openssl_error("expected host");
             close();
             return false;
         }
@@ -236,6 +236,23 @@ public:
     [[nodiscard]] const std::string& last_error() const noexcept override { return error_; }
 
 private:
+    /// Tie the handshake to the host we meant to reach: an IP literal is matched
+    /// against IP SANs, anything else against DNS SANs.
+    ///
+    /// OpenSSL 4.0 deprecates SSL_set1_host and splits it into the two calls
+    /// below. Address first, then name, is the order SSL_set1_host itself uses.
+    [[nodiscard]] bool expect_host(const char* name) {
+#if OPENSSL_VERSION_NUMBER >= 0x40000000L
+        if (::SSL_set1_ipaddr(ssl_, name) == 1) {
+            return true;
+        }
+        ::ERR_clear_error();  // "Not an IP literal" is the normal case for a name.
+        return ::SSL_set1_dnsname(ssl_, name) == 1;
+#else
+        return ::SSL_set1_host(ssl_, name) == 1;
+#endif
+    }
+
     /// Map a non-positive SSL_read / SSL_write return onto our status.
     ///
     /// The socket is blocking with a timeout, so an expired timeout surfaces as
